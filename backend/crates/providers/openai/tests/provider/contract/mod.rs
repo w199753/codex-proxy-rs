@@ -1140,12 +1140,12 @@ const CAPTURE_COMPLETED_SSE: &str = concat!(
 );
 
 #[derive(Clone, Default)]
-struct CapturedLogs {
+pub(super) struct CapturedLogs {
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 impl CapturedLogs {
-    fn json_events(&self) -> Vec<Value> {
+    pub(super) fn json_events(&self) -> Vec<Value> {
         let bytes = self.bytes.lock().expect("captured logs lock").clone();
         String::from_utf8(bytes)
             .expect("captured logs are UTF-8")

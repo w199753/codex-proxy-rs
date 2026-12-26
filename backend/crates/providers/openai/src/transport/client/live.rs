@@ -8,6 +8,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use gateway_core::operation::ProviderHttpHeader;
 use gateway_protocol::http::is_transport_managed_request_header;
+use gateway_protocol::openai::GPT_LIVE_1_2;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::compat::is_non_codex_request_header;
@@ -22,6 +23,94 @@ use super::super::{
     headers::is_managed_model_header, response_meta,
 };
 
+// 只观察首个视频媒体段，不能从 SDP 推断上游是否已处理画面
+fn video_section(sdp: &str) -> (&'static str, bool) {
+    let mut direction = "sendrecv";
+    let mut video = false;
+    let mut media = false;
+    let mut h264 = false;
+    for line in sdp.lines().map(str::trim) {
+        if let Some(description) = line.strip_prefix("m=") {
+            if video {
+                break;
+            }
+            media = true;
+            let mut fields = description.split_ascii_whitespace();
+            video = fields.next() == Some("video");
+            if video && fields.next() == Some("0") {
+                return ("disabled", false);
+            }
+        } else if video || !media {
+            match line {
+                "a=sendonly" => direction = "sendonly",
+                "a=recvonly" => direction = "recvonly",
+                "a=sendrecv" => direction = "sendrecv",
+                "a=inactive" => direction = "inactive",
+                _ if video && line.starts_with("a=rtpmap:") => {
+                    h264 |= line
+                        .split_ascii_whitespace()
+                        .nth(1)
+                        .is_some_and(|codec| codec.eq_ignore_ascii_case("H264/90000"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if video {
+        (direction, h264)
+    } else {
+        ("absent", false)
+    }
+}
+
+// 不记录任意模型文本、SDP、凭据或通话标识
+fn model_label(model: Option<&str>) -> &'static str {
+    match model {
+        Some(GPT_LIVE_1_2) => GPT_LIVE_1_2,
+        Some("gpt-live-1-codex") => "gpt-live-1-codex",
+        Some("gpt-live-1.1-codex") => "gpt-live-1.1-codex",
+        Some(_) => "other",
+        None => "unknown",
+    }
+}
+
+fn observe_live_offer(request_id: &str, outbound: &reqwest::Request) {
+    #[derive(serde::Deserialize)]
+    struct Session {
+        model: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Offer {
+        session: Option<Session>,
+        sdp: String,
+    }
+    let offer = outbound
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .and_then(|body| serde_json::from_slice::<Offer>(body).ok());
+    let model = offer
+        .as_ref()
+        .and_then(|o| o.session.as_ref())
+        .and_then(|session| session.model.as_deref());
+    let (video, h264) = offer
+        .as_ref()
+        .map_or(("unknown", false), |o| video_section(&o.sdp));
+    let v2 = outbound
+        .headers()
+        .get_all("openai-alpha")
+        .iter()
+        .any(|value| value == "quicksilver=v2");
+    tracing::info!(
+        request_id,
+        planned_model = GPT_LIVE_1_2,
+        sent_model = model_label(model),
+        quicksilver_v2 = v2,
+        video,
+        h264,
+        "codex live offer"
+    );
+}
+
 impl CodexBackendClient {
     /// Live 各端点共用画像与账号基线，不附加 Responses 的路由和续接字段
     pub(crate) fn live_request_headers(
@@ -29,6 +118,7 @@ impl CodexBackendClient {
         context: CodexRequestContext<'_>,
         extra_protocol_headers: &[ProviderHttpHeader],
         content_type: Option<&str>,
+        live_model: Option<&str>,
     ) -> CodexClientResult<HeaderMap> {
         let profile = self.profile.snapshot();
         let mut headers = self.model_request_headers(&profile, context)?;
@@ -70,6 +160,12 @@ impl CodexBackendClient {
             );
         }
         self.append_middleware_headers(&mut headers)?;
+        // Codex FramelessBidi 在建连与 sideband 均使用 Quicksilver v2
+        if live_model == Some(GPT_LIVE_1_2) {
+            headers
+                .entry("openai-alpha")
+                .or_insert(HeaderValue::from_static("quicksilver=v2"));
+        }
         super::super::correlation::scope_headers(
             &mut headers,
             context
@@ -79,25 +175,32 @@ impl CodexBackendClient {
         Ok(headers)
     }
 
-    /// 向 Codex realtime calls 端点发送账号级 POST；请求与响应正文不经过 serde。
+    /// 向 Codex realtime calls 端点发送账号级 POST，协商日志只读正文
     ///
     /// 业务扩展头保留多值字节，身份、环境和追踪边界由各端点共用的头组装处理
     pub(crate) async fn post_live_call(
         &self,
-        endpoint_path: &'static str,
+        live_model: &str,
         query: Option<&str>,
         content_type: Option<&str>,
         extra_protocol_headers: &[ProviderHttpHeader],
         body: Bytes,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<CodexLiveCallResponse> {
-        let mut url = endpoint_url(&self.base_url, endpoint_path);
+        let mut url = endpoint_url(&self.base_url, super::super::CODEX_REALTIME_CALLS_PATH);
         if let Some(query) = query {
             url.push('?');
             url.push_str(query);
         }
-        self.send_live_request(url, content_type, extra_protocol_headers, body, context)
-            .await
+        self.send_live_request(
+            url,
+            content_type,
+            extra_protocol_headers,
+            body,
+            context,
+            Some(live_model),
+        )
+        .await
     }
 
     /// 向显式上游 URL（hangup 位于 api.openai.com）发送账号级 POST。
@@ -109,8 +212,15 @@ impl CodexBackendClient {
         body: Bytes,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<CodexLiveCallResponse> {
-        self.send_live_request(url, content_type, extra_protocol_headers, body, context)
-            .await
+        self.send_live_request(
+            url,
+            content_type,
+            extra_protocol_headers,
+            body,
+            context,
+            None,
+        )
+        .await
     }
 
     async fn send_live_request(
@@ -120,11 +230,13 @@ impl CodexBackendClient {
         extra_protocol_headers: &[ProviderHttpHeader],
         body: Bytes,
         context: CodexRequestContext<'_>,
+        live_model: Option<&str>,
     ) -> CodexClientResult<CodexLiveCallResponse> {
         let headers = self.live_request_headers(
             context,
             extra_protocol_headers,
             Some(content_type.unwrap_or("application/json")),
+            live_model,
         )?;
 
         let trace = context
@@ -133,6 +245,11 @@ impl CodexBackendClient {
             .unwrap_or_default()
             .exchange("http_json");
         let outbound = self.prepare_http_request(url, headers, body).await?;
+        let observe_video =
+            live_model == Some(GPT_LIVE_1_2) && tracing::enabled!(tracing::Level::INFO);
+        if observe_video {
+            observe_live_offer(context.request_id, &outbound);
+        }
         trace.headers(
             "upstream.request.headers",
             serde_json::json!({"method": outbound.method().as_str(), "transport": "http_json"}),
@@ -198,7 +315,25 @@ impl CodexBackendClient {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let forwarded_headers = live_forwarded_headers(response.headers());
+        let reported_model = model_label(
+            response
+                .headers()
+                .get("openai-model")
+                .or_else(|| response.headers().get("x-openai-model"))
+                .and_then(|value| value.to_str().ok()),
+        );
         let body = response.bytes().await.map_err(CodexClientError::HttpJson)?;
+        if observe_video {
+            let (video, h264) =
+                std::str::from_utf8(&body).map_or(("unknown", false), video_section);
+            tracing::info!(
+                request_id = context.request_id,
+                reported_model,
+                video,
+                h264,
+                "codex live answer"
+            );
+        }
         trace.capture("upstream.response.body", &body);
         Ok(CodexLiveCallResponse {
             status: status.as_u16(),

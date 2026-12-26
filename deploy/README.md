@@ -463,8 +463,10 @@ Sound 需要有权限的付费 OAuth 账号，生成内容可能保存在上游�
 反向代理须允许 WebSocket Upgrade，Responses 的 `supports_websockets` 开关不影响语音。
 若通话已创建但报 `realtime websocket handshake failed`，检查客户端日志中 `connecting realtime websocket` 的目标是否为网关
 
-语音使用具备上游权限的 OAuth 账号，音频流由客户端与上游直接传输，路由与限制见
-[Codex Live 语音通话](../docs/api.md#codex-live-语音通话)
+通话使用具备上游权限的 OAuth 账号，音视频由客户端与上游直接传输。
+排查 GPT Live 1.2 屏幕共享时，在普通 INFO 日志中按 `request_id` 对照 `codex live offer` 和 `codex live answer`。
+启用普通文件日志时请查 `host.logging.file.directory`，无需开启请求转储。
+字段含义、路由与限制见 [Codex Live 语音通话](../docs/api.md#codex-live-语音通话)
 
 ### 时区与客户端环境信息
 

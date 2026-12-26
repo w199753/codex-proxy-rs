@@ -102,8 +102,16 @@ fn live_request() -> ProviderRequest {
 pub(super) fn live_request_with_headers(
     headers: Vec<gateway_core::operation::ProviderHttpHeader>,
 ) -> ProviderRequest {
+    live_offer(MODEL, "v=0", headers)
+}
+
+fn live_offer(
+    model_name: &str,
+    sdp: &str,
+    headers: Vec<gateway_core::operation::ProviderHttpHeader>,
+) -> ProviderRequest {
     let provider = ProviderKind::new("openai").unwrap();
-    let model = UpstreamModelId::new(MODEL).unwrap();
+    let model = UpstreamModelId::new(model_name).unwrap();
     let operation = Operation::ProviderHttp(
         ProviderHttpRequest::new(
             "realtime-calls",
@@ -112,7 +120,7 @@ pub(super) fn live_request_with_headers(
             headers,
             RawHttpPayload::new(
                 "openai",
-                Bytes::from(json!({"sdp":"v=0", "session":{"model":MODEL}}).to_string()),
+                Bytes::from(json!({"sdp":sdp, "session":{"model":model_name}}).to_string()),
             )
             .unwrap(),
         )
@@ -136,6 +144,98 @@ pub(super) fn live_request_with_headers(
         )
         .unwrap();
     ProviderRequest::new(operation, plan.candidates()[0].clone())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn live_video_negotiates_v2_without_exposing_the_offer_or_inventing_a_model() {
+    let captured = super::contract::CapturedLogs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    );
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, ACCOUNT).await;
+    let server = MockServer::start().await;
+    let offer = concat!(
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 100\r\na=sendonly\r\na=rtpmap:100 H264/90000\r\n",
+        "a=ice-pwd:private-offer-marker\r\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/codex/realtime/calls"))
+        .respond_with(|request: &wiremock::Request| {
+            let response = ResponseTemplate::new(201)
+                .insert_header("location", format!("/v1/live/{}", uuid::Uuid::new_v4()));
+            if request.headers["openai-alpha"] == "live-test" {
+                return response
+                    .insert_header("openai-model", MODEL)
+                    .set_body_raw("v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 100\r\n", "application/sdp");
+            }
+            response.set_body_raw(
+                "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\na=recvonly\r\na=rtpmap:100 H264/90000\r\n",
+                "application/sdp",
+            )
+        })
+        .expect(2)
+        .mount(&server).await;
+    let provider = provider_with_base_url(&store, server.uri());
+    for headers in [Vec::new(), live_protocol_headers()] {
+        let mut stream = provider
+            .clone()
+            .execute(
+                live_offer("gpt-live-1.2", offer, headers),
+                context("req_live_video", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    for (request, alpha) in requests.iter().zip(["quicksilver=v2", "live-test"]) {
+        assert_eq!(request.headers.get_all("openai-alpha").iter().count(), 1);
+        assert_eq!(request.headers["openai-alpha"], alpha);
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["session"]["model"], "gpt-live-1.2");
+        assert_eq!(body["sdp"], offer);
+    }
+    let events = captured.json_events();
+    let fields = events
+        .iter()
+        .map(|event| &event["fields"])
+        .filter(|fields| fields["request_id"] == "req_live_video")
+        .collect::<Vec<_>>();
+    let sent = fields
+        .iter()
+        .find(|f| f["message"] == "codex live offer")
+        .unwrap();
+    assert_eq!(sent["sent_model"], "gpt-live-1.2");
+    assert_eq!(sent["video"], "sendonly");
+    assert_eq!(sent["quicksilver_v2"], true);
+    let received = fields
+        .iter()
+        .find(|f| f["message"] == "codex live answer")
+        .unwrap();
+    assert_eq!(received["reported_model"], "unknown");
+    assert_eq!(received["video"], "recvonly");
+    assert_eq!(received["h264"], true);
+    let rejected = fields
+        .iter()
+        .rfind(|f| f["message"] == "codex live answer")
+        .unwrap();
+    assert_eq!(rejected["reported_model"], MODEL);
+    assert_eq!(rejected["video"], "disabled");
+    assert_eq!(rejected["h264"], false);
+    assert!(
+        !serde_json::to_string(&fields)
+            .unwrap()
+            .contains("private-offer-marker")
+    );
 }
 
 #[derive(Debug)]
@@ -209,6 +309,11 @@ async fn bootstrap_with_affinity(
 async fn live_bootstrap_preserves_model_through_middleware_and_metadata() {
     let (_provider, _store, upstream) = bootstrap().await;
     upstream.verify().await;
+    assert!(
+        !upstream.received_requests().await.unwrap()[0]
+            .headers
+            .contains_key("openai-alpha")
+    );
 }
 
 #[tokio::test]

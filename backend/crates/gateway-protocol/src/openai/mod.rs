@@ -3,6 +3,9 @@
 /// OpenAI 线协议载荷与事件的协议标识
 pub const OPENAI_PROTOCOL: &str = "openai";
 
+/// 支持 WebRTC 视频输入的 GPT Live 1.2 模型标识
+pub const GPT_LIVE_1_2: &str = "gpt-live-1.2";
+
 /// 只读取原生图像生成的流式开关，其他字段和校验仍交给上游
 #[must_use]
 pub fn image_generation_stream(body: &[u8]) -> bool {

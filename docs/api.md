@@ -1438,7 +1438,7 @@ CPR 默认路径为 `/v1/cpr/link`，使用同一数据面入口认证，不接�
 
 语音通话复用数据面 Client Key 鉴权，并按该 Key 的账号分组选路。通话引导是一次性请求，走与其他
 `/v1/*` 数据面请求相同的调度、准入与请求记录；通话建立后的 sideband 与 hangup 使用引导时选中的
-账号（call id 与账号、创建 Key 绑定），音频流不经过网关。
+账号（call id 与账号、创建 Key 绑定）。音频和屏幕视频通过 WebRTC 在客户端与上游之间传输，不经过网关。
 
 | 路由 | 说明 |
 | --- | --- |
@@ -1453,6 +1453,18 @@ CPR 默认路径为 `/v1/cpr/link`，使用同一数据面入口认证，不接�
 `session.model` 或顶层 `model` 中的 `gpt-realtime` 系模型名归一为 `gpt-live-1-codex`，其余模型原样透传；
 模型字段缺失时按默认语音模型参与检查。归一后的模型参与账号模型权限检查：账号范围整体禁止该模型时
 引导请求按路由错误拒绝，被禁账号不会服务语音通话
+
+使用 GPT Live 1.2 时，在引导请求的 `session.model` 指定 `gpt-live-1.2`，并在 SDP Offer 中提供视频轨道。
+非空的 `session.model` 优先于顶层 `model`。解析为 1.2 时，网关将顶层模型归入 `session.model`，去掉重复的顶层字段。
+已经只在会话内指定 1.2 的标准 JSON 保留原始请求字节。引导和该通话的 sideband 握手缺少
+`OpenAI-Alpha` 时补入 `quicksilver=v2`，已有值保留。省略模型或仅提供视频轨道不会自动选择 1.2。
+
+1.2 的 INFO 日志按 `request_id` 关联。发送前的 `codex live offer` 记录选路模型 `planned_model`、
+出站中间件处理后的 `sent_model` 和 `quicksilver_v2`。成功响应的 `codex live answer` 从
+`OpenAI-Model` 或 `X-OpenAI-Model` 响应头读取 `reported_model`，缺失时记为 `unknown`，未识别的名称记为 `other`。
+两条日志中的 `video` 和 `h264` 描述首个视频媒体段的方向和 H.264 声明。
+`absent` 表示没有视频段，`disabled` 表示端口为零。Offer 的 `sendonly` 与 Answer 的 `recvonly`
+表示协商了客户端发往上游的视频方向。是否收到画面、是否能理解画面仍需分别从客户端媒体统计和同一通话内的识别结果确认。
 
 引导、sideband 与 hangup 的业务扩展头默认透传；认证、账号身份、下游环境与传输头遵守
 [请求头与身份](#请求头与身份)边界。`X-Session-Id`、`Voice-Session-Id` 是 Live 业务会话标识，原样透传。

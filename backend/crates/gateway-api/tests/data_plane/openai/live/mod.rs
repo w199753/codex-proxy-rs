@@ -391,6 +391,58 @@ async fn json_call_is_forwarded_to_the_realtime_calls_endpoint_with_rewritten_mo
 }
 
 #[tokio::test]
+async fn live_video_routes_the_session_model_and_preserves_the_original_offer() {
+    let capture = LiveCapture::new();
+    let body = br#"{ "session": {"model":"gpt-live-1.2","delegation":{"type":"client"},"future":17},
+        "sdp":"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\na=sendonly\r\na=rtpmap:100 H264/90000\r\n", "extension":true }"#;
+    api_router(Arc::clone(&capture) as Arc<dyn ExecutionService>)
+        .await
+        .oneshot(
+            Request::post("/v1/live")
+                .header(AUTHORIZATION, format!("Bearer {LIVE_KEY}"))
+                .header("content-type", "application/json")
+                .header("openai-alpha", "quicksilver=v2")
+                .body(Body::from(&body[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let captured = capture.captured.lock().unwrap().take().unwrap();
+    assert_eq!(captured.upstream_model.unwrap().as_str(), "gpt-live-1.2");
+    let Operation::ProviderHttp(request) = captured.operation else {
+        panic!("expected live operation");
+    };
+    assert_eq!(request.payload().body().as_ref(), body);
+    assert!(
+        request
+            .headers()
+            .iter()
+            .any(|h| h.name() == "openai-alpha" && h.value() == "quicksilver=v2")
+    );
+}
+
+#[tokio::test]
+async fn live_video_uses_one_authoritative_model_for_codex() {
+    for mut body in [
+        json!({"model":"gpt-live-1.2"}),
+        json!({"model":"gpt-live-1.2","session":null}),
+        json!({"model":"gpt-realtime","session":{"model":"gpt-live-1.2","future":42}}),
+    ] {
+        body["sdp"] = json!("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\n");
+        let (_, captured) =
+            capture_live_call(Body::from(body.to_string()), "application/json").await;
+        let (Operation::ProviderHttp(request), _) = captured.unwrap() else {
+            panic!("expected live operation");
+        };
+        let wire: Value = serde_json::from_slice(request.payload().body()).unwrap();
+        assert_eq!(wire["session"]["model"], "gpt-live-1.2");
+        assert_eq!(wire["session"]["future"], body["session"]["future"]);
+        assert_eq!(wire["sdp"], body["sdp"]);
+        assert!(wire.get("model").is_none());
+    }
+}
+
+#[tokio::test]
 async fn sdp_text_is_wrapped_into_the_json_call_request() {
     let (status, captured) = capture_live_call(
         Body::from("v=0\r\no=- 1 1 IN IP4 0.0.0.0"),

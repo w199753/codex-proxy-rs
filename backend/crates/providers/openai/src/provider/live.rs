@@ -34,9 +34,9 @@ use crate::credential::{
     SelectCodexProviderEndpointCredential,
 };
 use crate::profile::CodexWireProfile;
+use crate::transport::CodexRequestContext;
 use crate::transport::headers::websocket_header_pairs;
 use crate::transport::websocket::{connect_live_sideband, into_live_relay};
-use crate::transport::{CODEX_REALTIME_CALLS_PATH, CodexRequestContext};
 
 /// realtime calls 在 [`ProviderHttpRequest::endpoint`] 中的符号名；
 /// Provider 将其映射到固定上游路径 [`CODEX_REALTIME_CALLS_PATH`]。
@@ -456,7 +456,7 @@ fn cold_live_call_stream(request: ColdLiveCall) -> EventStream {
             _ = cancellation.cancelled() => Err(CodexHandshakeAttemptError::Cancelled),
             _ = deadline.wait() => Err(CodexHandshakeAttemptError::Timeout),
             response = client.post_live_call(
-                CODEX_REALTIME_CALLS_PATH,
+                request.upstream_model.as_str(),
                 request.endpoint_query.as_deref(),
                 request.content_type.as_deref(),
                 &request.protocol_headers,
@@ -717,7 +717,12 @@ impl LiveGateway for CodexLiveGateway {
                 Some(&installation_id),
             );
             let headers = client
-                .live_request_headers(context, &request.protocol_headers, None)
+                .live_request_headers(
+                    context,
+                    &request.protocol_headers,
+                    None,
+                    Some(&call.record.data.model),
+                )
                 .map_err(map_live_http_error)?;
             let mut headers = websocket_header_pairs(&headers);
             if !request.subprotocols.is_empty() {

@@ -20,7 +20,7 @@ use gateway_core::event::ProviderResponseHeader;
 use gateway_core::operation::{
     ProviderHttpHeader, ProviderHttpMethod, ProviderHttpRequest, RawHttpPayload,
 };
-use gateway_protocol::openai::OPENAI_PROTOCOL;
+use gateway_protocol::openai::{GPT_LIVE_1_2, OPENAI_PROTOCOL};
 use serde_json::{Value, json};
 
 use crate::data_plane::error::openai_error_response;
@@ -215,11 +215,27 @@ pub(crate) fn codex_realtime_model(model: Option<String>) -> String {
     trimmed.to_owned()
 }
 
-/// 按官方合同的观测，把归一后的模型写回引导体；无模型字段时不改写。
+/// Codex 后端从 session.model 读取模型，标准引导体无需重新序列化
 pub(crate) fn rewrite_call_request_model(body: Bytes, upstream_model: &str) -> Bytes {
     let Ok(mut payload) = serde_json::from_slice::<serde_json::Map<String, Value>>(&body) else {
         return body;
     };
+    if upstream_model == GPT_LIVE_1_2 {
+        // 仅在明确请求 Live 1.2 时将顶层模型移入会话，避免路由检查与实际请求不一致
+        if payload.remove("model").is_none()
+            && payload
+                .get("session")
+                .and_then(|s| s.get("model"))
+                .and_then(Value::as_str)
+                == Some(GPT_LIVE_1_2)
+        {
+            return body;
+        }
+        let session = payload.entry("session").or_insert(Value::Null);
+        if session.is_null() {
+            *session = Value::Object(serde_json::Map::new());
+        }
+    }
     let mut changed = false;
     if let Some(session) = payload.get_mut("session").filter(|s| !s.is_null())
         && let Some(session) = session.as_object_mut()
